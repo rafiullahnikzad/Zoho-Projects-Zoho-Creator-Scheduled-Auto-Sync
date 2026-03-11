@@ -1,0 +1,284 @@
+// ============================================================
+// SCHEDULER: Auto-Sync Latest Projects from Zoho Projects
+//            → Zoho Creator (Upsert: Update or Create)
+// Author   : Rafiullah Nikzad | github.com/rafiullahnikzad
+// Version  : 1.0.0
+// ============================================================
+
+portalId = "YOUR_PORTAL_ID"; // ← Replace with your Zoho Projects Portal ID
+
+// Fetch latest 50 projects (no sort params — not supported by Projects REST API)
+projects_url = "https://projectsapi.zoho.com/restapi/portal/" + portalId + "/projects/?index=1&range=50";
+projects_response = invokeurl
+[
+	url :projects_url
+	type :GET
+	connection:"YOUR_PROJECTS_CONNECTION" // ← Replace with your connection name
+];
+projects_list = projects_response.get("projects");
+
+if(projects_list == null || projects_list.size() == 0)
+{
+	info "No projects returned — nothing to sync.";
+	return;
+}
+
+info "=== SCHEDULER RUN STARTED === Projects fetched: " + projects_list.size();
+success_count = 0;
+update_count = 0;
+create_count = 0;
+skip_count = 0;
+error_count = 0;
+
+for each  project in projects_list
+{
+	proj_id_str = ifnull(project.get("id_string"),"");
+	proj_name = ifnull(project.get("name"),"");
+	if(proj_id_str == "")
+	{
+		skip_count = skip_count + 1;
+		continue;
+	}
+
+	// ── Extract custom fields from cfMap ──
+	cfMap = Map();
+	customFields = project.get("custom_fields");
+	if(customFields != null)
+	{
+		for each  cf in customFields
+		{
+			for each  k in cf.keys()
+			{
+				cfMap.put(k,cf.get(k));
+			}
+		}
+	}
+
+	// ── Standard fields ──
+	proj_status = ifnull(project.get("custom_status_name"),"");
+	proj_owner = ifnull(project.get("owner_name"),"");
+	proj_email = ifnull(project.get("owner_email"),"");
+
+	// ── Custom fields (adjust keys to match your Zoho Projects custom field names) ──
+	customer_name    = ifnull(cfMap.get("Customer"),"");
+	engine_name      = ifnull(cfMap.get("Engine Name"),"");
+	location_name    = ifnull(cfMap.get("Location Name"),"");
+	invoice_status   = ifnull(cfMap.get("Invoice Status"),"");
+	sale_order_total = ifnull(cfMap.get("Sale Order Total"),"");
+	invoiced_date_raw = ifnull(cfMap.get("Invoiced Date"),"");
+
+	// ── Strip HTML tags from Test Type field ──
+	test_type_raw = ifnull(cfMap.get("Test Type"),"");
+	test_type = test_type_raw.replaceAll("<div>","").replaceAll("</div>","").replaceAll("<br>","").replaceAll("</br>","").replaceAll("<br/>","");
+
+	// ── Date conversions: MM-dd-yyyy → dd-MMM-yyyy ──
+	proj_start = "";
+	proj_end = "";
+	invoiced_date = "";
+	proj_start_raw = ifnull(project.get("start_date"),"");
+	proj_end_raw   = ifnull(project.get("end_date"),"");
+	if(proj_start_raw != "" && proj_start_raw != null)
+	{
+		proj_start = proj_start_raw.toDate("MM-dd-yyyy").toString("dd-MMM-yyyy");
+	}
+	if(proj_end_raw != "" && proj_end_raw != null)
+	{
+		proj_end = proj_end_raw.toDate("MM-dd-yyyy").toString("dd-MMM-yyyy");
+	}
+	if(invoiced_date_raw != "" && invoiced_date_raw != null)
+	{
+		invoiced_date = invoiced_date_raw.toDate("MM-dd-yyyy").toString("dd-MMM-yyyy");
+	}
+
+	// ── Build project_map for Creator ──
+	// Adjust field API names to match your Creator form fields
+	project_map = Map();
+	project_map.put("Project_Name",proj_name);
+	project_map.put("Project_Id",proj_id_str);
+	project_map.put("Status",proj_status);
+	project_map.put("Start_Date",proj_start);
+	project_map.put("End_Date",proj_end);
+	project_map.put("Owner",proj_owner);
+	project_map.put("Owner_Email",proj_email);
+	project_map.put("Test_Type",test_type);
+	project_map.put("Invoice_Status1",invoice_status);
+	project_map.put("Total_Invoice_amount",sale_order_total);
+	project_map.put("Invoiced_date",invoiced_date);
+
+	// ── CLIENT lookup ──
+	// Report: YOUR_CONTACTS_REPORT | Form: YOUR_CONTACTS_FORM
+	// Replace these with your actual Creator app, project, report and form names
+	if(customer_name != "")
+	{
+		client_id_found = "";
+
+		// Attempt 1: exact match
+		r1 = zoho.creator.getRecords("YOUR_APP_NAME","YOUR_PROJECT_NAME","YOUR_CONTACTS_REPORT","Name == \"" + customer_name + "\"",1,1,"YOUR_CREATOR_CONNECTION");
+		if(r1.get("code") == 3000 && r1.get("data").size() > 0)
+		{
+			client_id_found = r1.get("data").get(0).get("ID").toString();
+		}
+
+		// Attempt 2: contains (handles special chars like & , . etc.)
+		if(client_id_found == "")
+		{
+			r2 = zoho.creator.getRecords("YOUR_APP_NAME","YOUR_PROJECT_NAME","YOUR_CONTACTS_REPORT","Name contains \"" + customer_name + "\"",1,1,"YOUR_CREATOR_CONNECTION");
+			if(r2.get("code") == 3000 && r2.get("data").size() > 0)
+			{
+				client_id_found = r2.get("data").get(0).get("ID").toString();
+				info "ℹ️ Client via contains: " + customer_name;
+			}
+		}
+
+		// Attempt 3: startsWith — safe subString with length guard
+		if(client_id_found == "")
+		{
+			prefix_len = 10;
+			if(customer_name.length() < 10)
+			{
+				prefix_len = customer_name.length();
+			}
+			name_prefix = customer_name.subString(0,prefix_len);
+			r3 = zoho.creator.getRecords("YOUR_APP_NAME","YOUR_PROJECT_NAME","YOUR_CONTACTS_REPORT","Name starts with \"" + name_prefix + "\"",1,1,"YOUR_CREATOR_CONNECTION");
+			if(r3.get("code") == 3000 && r3.get("data").size() > 0)
+			{
+				client_id_found = r3.get("data").get(0).get("ID").toString();
+				info "ℹ️ Client via startsWith: " + customer_name;
+			}
+		}
+
+		if(client_id_found != "")
+		{
+			project_map.put("Client",client_id_found.toLong());
+		}
+		else
+		{
+			// Not found — auto-create client contact
+			new_client_map = Map();
+			new_client_map.put("Name",customer_name);
+			create_client = zoho.creator.createRecord("YOUR_APP_NAME","YOUR_PROJECT_NAME","YOUR_CONTACTS_FORM",new_client_map,Map(),"YOUR_CREATOR_CONNECTION");
+			if(create_client.get("code") == 3000)
+			{
+				project_map.put("Client",create_client.get("data").get("ID").toLong());
+				info "🆕 CLIENT CREATED: " + customer_name;
+			}
+			else
+			{
+				info "⚠️ Client not linked: " + customer_name + " | code: " + create_client.get("code");
+			}
+		}
+	}
+
+	// ── ENGINE lookup ──
+	// No auto-create — engines are managed by an external workflow (e.g. Zoho Books)
+	if(engine_name != "")
+	{
+		eng_id_found = "";
+
+		// Attempt 1: exact match
+		e1 = zoho.creator.getRecords("YOUR_APP_NAME","YOUR_PROJECT_NAME","YOUR_ENGINES_REPORT","Engines_Name == \"" + engine_name + "\"",1,1,"YOUR_CREATOR_CONNECTION");
+		if(e1.get("code") == 3000 && e1.get("data").size() > 0)
+		{
+			eng_id_found = e1.get("data").get(0).get("ID").toString();
+		}
+
+		// Attempt 2: contains
+		if(eng_id_found == "")
+		{
+			e2 = zoho.creator.getRecords("YOUR_APP_NAME","YOUR_PROJECT_NAME","YOUR_ENGINES_REPORT","Engines_Name contains \"" + engine_name + "\"",1,1,"YOUR_CREATOR_CONNECTION");
+			if(e2.get("code") == 3000 && e2.get("data").size() > 0)
+			{
+				eng_id_found = e2.get("data").get(0).get("ID").toString();
+				info "ℹ️ Engine via contains: " + engine_name;
+			}
+		}
+
+		if(eng_id_found != "")
+		{
+			project_map.put("Engine",eng_id_found.toLong());
+		}
+		else
+		{
+			info "⚠️ Engine not found (skipping): " + engine_name;
+		}
+	}
+
+	// ── LOCATION lookup ──
+	// No auto-create — locations are managed by an external workflow
+	if(location_name != "")
+	{
+		loc_id_found = "";
+
+		// Attempt 1: exact match
+		l1 = zoho.creator.getRecords("YOUR_APP_NAME","YOUR_PROJECT_NAME","YOUR_LOCATIONS_REPORT","Location_Name == \"" + location_name + "\"",1,1,"YOUR_CREATOR_CONNECTION");
+		if(l1.get("code") == 3000 && l1.get("data").size() > 0)
+		{
+			loc_id_found = l1.get("data").get(0).get("ID").toString();
+		}
+
+		// Attempt 2: contains
+		if(loc_id_found == "")
+		{
+			l2 = zoho.creator.getRecords("YOUR_APP_NAME","YOUR_PROJECT_NAME","YOUR_LOCATIONS_REPORT","Location_Name contains \"" + location_name + "\"",1,1,"YOUR_CREATOR_CONNECTION");
+			if(l2.get("code") == 3000 && l2.get("data").size() > 0)
+			{
+				loc_id_found = l2.get("data").get(0).get("ID").toString();
+				info "ℹ️ Location via contains: " + location_name;
+			}
+		}
+
+		if(loc_id_found != "")
+		{
+			project_map.put("Location",loc_id_found.toLong());
+		}
+		else
+		{
+			info "⚠️ Location not found (skipping): " + location_name;
+		}
+	}
+
+	// ── Upsert: Check if project exists in Creator → UPDATE or CREATE ──
+	proj_filter = "Project_Id == \"" + proj_id_str + "\"";
+	search = zoho.creator.getRecords("YOUR_APP_NAME","YOUR_PROJECT_NAME","YOUR_PROJECTS_REPORT",proj_filter,1,1,"YOUR_CREATOR_CONNECTION");
+	other_params = Map();
+
+	if(search.get("code") == 3000 && search.get("data").size() > 0)
+	{
+		// Record exists → UPDATE
+		creator_rec_id = search.get("data").get(0).get("ID");
+		update_response = zoho.creator.updateRecord("YOUR_APP_NAME","YOUR_PROJECT_NAME","YOUR_PROJECTS_REPORT",creator_rec_id.toLong(),project_map,other_params,"YOUR_CREATOR_CONNECTION");
+		if(update_response.get("code") == 3000)
+		{
+			update_count = update_count + 1;
+			success_count = success_count + 1;
+			info "✅ UPDATED [" + proj_id_str + "] " + proj_name + " | Client: " + customer_name + " | Invoice: " + invoice_status + " | Amount: " + sale_order_total;
+		}
+		else
+		{
+			error_count = error_count + 1;
+			info "❌ UPDATE ERROR [" + proj_id_str + "] " + proj_name + " | " + update_response;
+		}
+	}
+	else
+	{
+		// New project → CREATE
+		create_response = zoho.creator.createRecord("YOUR_APP_NAME","YOUR_PROJECT_NAME","YOUR_PROJECTS_FORM",project_map,other_params,"YOUR_CREATOR_CONNECTION");
+		if(create_response.get("code") == 3000)
+		{
+			create_count = create_count + 1;
+			success_count = success_count + 1;
+			info "🆕 CREATED [" + proj_id_str + "] " + proj_name + " | Client: " + customer_name + " | Invoice: " + invoice_status + " | Amount: " + sale_order_total;
+		}
+		else
+		{
+			error_count = error_count + 1;
+			info "❌ CREATE ERROR [" + proj_id_str + "] " + proj_name + " | " + create_response;
+		}
+	}
+}
+
+info "=== SCHEDULER RUN COMPLETE ===";
+info "Processed: " + projects_list.size();
+info "Success: " + success_count + " (Updates: " + update_count + " | Creates: " + create_count + ")";
+info "Skipped: " + skip_count;
+info "Errors: " + error_count;
